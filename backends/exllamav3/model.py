@@ -2,11 +2,13 @@ import asyncio
 from collections import OrderedDict
 from dataclasses import dataclass
 import gc
+import hashlib
 import pathlib
 import re
 import time
 from asyncio import CancelledError
 
+from fastapi import HTTPException
 import torch
 from itertools import zip_longest
 from typing import (
@@ -22,6 +24,8 @@ from exllamav3 import (
     AsyncJob,
     Cache,
     Config,
+    ControlVector,
+    ControlVectorError,
     Generator,
     Model,
     Tokenizer,
@@ -314,6 +318,92 @@ class ExllamaV3Container:
         self.load_condition = asyncio.Condition()
         self.autosplit_reserve = [96 / 1024]
         self.encode_cache = OrderedDict()
+        self.control_vectors: Dict[str, ControlVector] = {}
+        self.control_vector_warnings: Dict[str, List[str]] = {}
+        self.quant_sha256: str = ""
+
+    @staticmethod
+    def _compute_quant_sha256(model_directory: pathlib.Path) -> str:
+        h = hashlib.sha256()
+        for fname in ("config.json", "quantization_config.json", "model.safetensors.index.json"):
+            p = model_directory / fname
+            if p.exists():
+                h.update(fname.encode("utf-8"))
+                h.update(p.read_bytes())
+        return h.hexdigest()
+
+    def _normalized_kv_quant(self) -> str:
+        return str(self.cache_mode or "FP16").strip().lower()
+
+    def register_control_vector(self, name: str, cv: ControlVector) -> List[str]:
+        warnings = cv.check_environment_warnings(
+            quant_sha256=self.quant_sha256 or None,
+            kv_cache_quant=self._normalized_kv_quant(),
+        )
+        for msg in warnings:
+            xlogger.warning(f"Control vector '{name}': {msg}")
+        self.control_vectors[name] = cv
+        self.control_vector_warnings[name] = warnings
+        xlogger.info(
+            f"Loaded control vector '{name}' (layout={cv.layout}, mode={cv.mode}, "
+            f"spec_v={cv.spec_version}, rank={cv.rank}, layers={len(cv.layers)}, "
+            f"alpha={cv.alpha_default:g}, sha256={cv.content_sha256[:12]})"
+        )
+        return warnings
+
+    def unregister_control_vector(self, name: str) -> bool:
+        existed = self.control_vectors.pop(name, None) is not None
+        self.control_vector_warnings.pop(name, None)
+        return existed
+
+    def list_control_vectors(self) -> List[dict]:
+        return [
+            cv.to_info_dict(self.control_vector_warnings.get(name, []))
+            for name, cv in self.control_vectors.items()
+        ]
+
+    def resolve_control_vector(self, name: Optional[str]) -> Optional[ControlVector]:
+        if not name:
+            return None
+        cv = self.control_vectors.get(name)
+        if cv is None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unknown control_vector {name!r}. Registered: {sorted(self.control_vectors)}",
+            )
+        return cv
+
+    def load_configured_control_vectors(self) -> None:
+        cv_cfg = getattr(config, "control_vectors", None)
+        if cv_cfg is None:
+            return
+        hidden_size = getattr(self.config, "hidden_size", None)
+        num_layers = getattr(self.config, "num_hidden_layers", None)
+        to_load: Dict[str, pathlib.Path] = {}
+
+        cv_dir = getattr(cv_cfg, "control_vector_dir", None)
+        if cv_dir:
+            dpath = pathlib.Path(cv_dir).expanduser()
+            if dpath.is_dir():
+                for ext in ("*.glp", "*.gglp", "*.gguf"):
+                    for fpath in sorted(dpath.glob(ext)):
+                        to_load[fpath.stem] = fpath
+
+        for name, raw_path in (getattr(cv_cfg, "vectors", None) or {}).items():
+            to_load[name] = pathlib.Path(raw_path).expanduser()
+
+        for name, fpath in to_load.items():
+            try:
+                cv = ControlVector.from_file(
+                    fpath,
+                    name=name,
+                    expected_hidden_size=hidden_size,
+                    num_layers=num_layers,
+                )
+                self.register_control_vector(name, cv)
+            except (ControlVectorError, OSError) as exc:
+                xlogger.error(f"Failed to load control vector '{name}' from {fpath}: {exc}")
+                raise
 
     # Required methods
     @classmethod
@@ -346,6 +436,7 @@ class ExllamaV3Container:
         self = cls()
 
         self.model_dir = model_directory
+        self.quant_sha256 = self._compute_quant_sha256(model_directory)
         self.hf_model = hf_model
         # Optional RYS layer map (list of layer indices or a string spec such
         # as "0..6,4..6"); must be set when the config is created so the model
@@ -1442,6 +1533,10 @@ class ExllamaV3Container:
             # Update the state of the container var
             if self.max_batch_size is None:
                 self.max_batch_size = self.generator.generator.max_batch_size
+
+            # Load configured startup control vectors (if any)
+            if not self.control_vectors:
+                self.load_configured_control_vectors()
 
             # Report the effective intervals (the engine rounds the ingestion
             # interval up to a multiple of chunk_size)
@@ -2665,6 +2760,9 @@ class ExllamaV3Container:
         in_reasoning = phases is not None and phases.reasoning
 
         generation = {}
+        active_control_vector = self.resolve_control_vector(
+            getattr(params, "control_vector", None)
+        )
         try:
             job = AsyncJob(
                 self.generator,
@@ -2686,6 +2784,7 @@ class ExllamaV3Container:
                 max_rq_tokens=max_rq_tokens,
                 stop_on_loop=bool(params.loop_detect),
                 cache_salt=getattr(params, "cache_salt", None),
+                control_vector=active_control_vector,
                 filters=(
                     []
                     if in_reasoning and not (phases.engine_trigger or phases.gated)

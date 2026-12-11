@@ -5,8 +5,9 @@ from pydantic import (
     Field,
     PrivateAttr,
     field_validator,
+    model_validator,
 )
-from typing import List, Literal, Optional, Union
+from typing import Dict, List, Literal, Optional, Union
 
 
 CACHE_SIZES = Literal["FP16", "Q8", "Q6", "Q4"]
@@ -1027,6 +1028,27 @@ class DeveloperConfig(BaseConfigModel):
     )
 
 
+class ControlVectorsConfig(BaseConfigModel):
+    """Options for runtime control vectors (GLP projective and llama.cpp additive GGUF)."""
+
+    control_vector_dir: Optional[str] = Field(
+        None,
+        description="Optional directory of .glp/.gglp/.gguf control vectors loaded at startup.",
+    )
+    vectors: Dict[str, str] = Field(
+        default_factory=dict,
+        description="Named control-vector registry mapping request name -> file path.",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_flat_mapping(cls, data):
+        if isinstance(data, dict) and not ({"control_vector_dir", "vectors"} & set(data.keys())):
+            if all(isinstance(k, str) and isinstance(v, str) for k, v in data.items()):
+                return {"vectors": data}
+        return data
+
+
 class TabbyConfigModel(BaseModel):
     """Base model for a TabbyConfig."""
 
@@ -1047,6 +1069,9 @@ class TabbyConfigModel(BaseModel):
     )
     lora: Optional[LoraConfig] = Field(
         default_factory=LoraConfig.model_construct,
+    )
+    control_vectors: Optional[ControlVectorsConfig] = Field(
+        default_factory=ControlVectorsConfig.model_construct,
     )
     embeddings: Optional[EmbeddingsConfig] = Field(
         default_factory=EmbeddingsConfig.model_construct,

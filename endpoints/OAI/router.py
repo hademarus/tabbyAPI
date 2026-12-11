@@ -93,6 +93,10 @@ async def completion_request(request: Request, data: CompletionRequest) -> Compl
         if data.model:
             await load_inline_model(data.model, request)
         await check_model_container()
+        if getattr(data, "control_vector", None) and hasattr(
+            model.container, "resolve_control_vector"
+        ):
+            model.container.resolve_control_vector(data.control_vector)
         model_path = model.container.model_dir
 
     # Prepare raw prompt (will be str or list[str])
@@ -172,6 +176,10 @@ async def chat_completion_request(
         if data.model:
             await load_inline_model(data.model, request)
         await check_model_container()
+        if getattr(data, "control_vector", None) and hasattr(
+            model.container, "resolve_control_vector"
+        ):
+            model.container.resolve_control_vector(data.control_vector)
         model_path = model.container.model_dir
 
     # Prepare raw prompt

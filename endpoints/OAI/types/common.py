@@ -124,6 +124,14 @@ class CommonCompletionRequest(BaseSamplerRequest):
         ),
     )
 
+    control_vector: Optional[str] = Field(
+        default=None,
+        description=(
+            "Optional registered control vector name (GLP or additive GGUF) to apply "
+            "to this request. Prefix caches and dynamic batches are isolated per vector."
+        ),
+    )
+
     # Extra OAI request stuff
     best_of: Optional[int] = Field(
         description="Not parsed. Only used for OAI compliance.", default=None

@@ -533,6 +533,15 @@ async def unload_loras():
     await model.unload_loras()
 
 
+@router.get("/v1/control_vectors", dependencies=[Depends(check_api_key)])
+async def list_control_vectors():
+    """Lists registered runtime control vectors (GLP or additive GGUF)."""
+    container = getattr(model, "container", None)
+    if container is None or not hasattr(container, "list_control_vectors"):
+        return {"control_vectors": []}
+    return {"control_vectors": container.list_control_vectors()}
+
+
 @router.get("/v1/model/embedding/list", dependencies=[Depends(check_api_key)])
 async def list_embedding_models(request: Request) -> ModelList:
     """
