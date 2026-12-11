@@ -3,12 +3,15 @@ from collections import OrderedDict
 from dataclasses import dataclass
 import gc
 import hashlib
+import importlib.metadata
+import json
 import pathlib
 import re
 import time
 from asyncio import CancelledError
 
 from fastapi import HTTPException
+from safetensors.numpy import save as safetensors_save
 import torch
 from itertools import zip_longest
 from typing import (
@@ -29,6 +32,9 @@ from exllamav3 import (
     Generator,
     Model,
     Tokenizer,
+    capture_hidden_states,
+    sim_kvq_from_cache,
+    teacher_forced_logprobs,
 )
 from exllamav3.cache import CacheLayer_quant
 from backends.exllamav3.grammar import ExLlamaV3Grammar, MessageGate
@@ -321,6 +327,8 @@ class ExllamaV3Container:
         self.control_vectors: Dict[str, ControlVector] = {}
         self.control_vector_warnings: Dict[str, List[str]] = {}
         self.quant_sha256: str = ""
+        self.quant_spec: str = "unknown"
+        self.diagnostics_lock = asyncio.Lock()
 
     @staticmethod
     def _compute_quant_sha256(model_directory: pathlib.Path) -> str:
@@ -405,6 +413,209 @@ class ExllamaV3Container:
                 xlogger.error(f"Failed to load control vector '{name}' from {fpath}: {exc}")
                 raise
 
+    @staticmethod
+    def _detect_quant_spec(model_directory: pathlib.Path) -> str:
+        qpath = model_directory / "quantization_config.json"
+        if qpath.exists():
+            try:
+                head = qpath.read_bytes()[:4096].decode("utf-8", errors="ignore")
+                m_method = re.search(r'"quant_method"\s*:\s*"([^"]+)"', head)
+                m_bits = re.search(r'"bits"\s*:\s*([0-9.]+)', head)
+                m_head = re.search(r'"head_bits"\s*:\s*([0-9.]+)', head)
+                method = m_method.group(1) if m_method else "exl3"
+                parts = [method]
+                if m_bits:
+                    parts.append(f"{m_bits.group(1)}bpw")
+                if m_head:
+                    parts.append(f"h{m_head.group(1)}")
+                return "-".join(parts)
+            except Exception:
+                pass
+        return model_directory.name
+
+    def register_control_vector_bytes(self, name: str, raw_bytes: bytes) -> dict:
+        hidden_size = getattr(self.config, "hidden_size", None)
+        num_layers = getattr(self.config, "num_hidden_layers", None)
+        try:
+            cv = ControlVector.from_bytes(
+                raw_bytes,
+                name=name,
+                expected_hidden_size=hidden_size,
+                num_layers=num_layers,
+            )
+        except ControlVectorError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        warnings = self.register_control_vector(name, cv)
+        return {
+            "name": name,
+            "content_sha256": cv.content_sha256,
+            "layers": sorted(cv.layers),
+            "cache_isolated": True,
+            "provenance_warnings": warnings,
+        }
+
+    def diagnostics_info(self) -> dict:
+        try:
+            engine_version = importlib.metadata.version("exllamav3")
+        except Exception:
+            engine_version = "unknown"
+
+        num_streams = int(getattr(self.config, "hc_mult", 1) or 1)
+        template_str: Optional[str] = None
+        if self.prompt_template and getattr(self.prompt_template, "raw_template", None):
+            template_str = self.prompt_template.raw_template
+        else:
+            tok_cfg = getattr(self.tokenizer, "tokenizer_config_dict", None) or {}
+            raw_ct = tok_cfg.get("chat_template")
+            if isinstance(raw_ct, str):
+                template_str = raw_ct
+
+        template_sha = (
+            hashlib.sha256(template_str.encode("utf-8")).hexdigest() if template_str else ""
+        )
+        tags: List[str] = []
+        r_start = getattr(self, "reasoning_start_token", None)
+        r_end = getattr(self, "reasoning_end_token", None)
+        if r_start and r_start != "auto" and r_end and r_end != "auto":
+            tags = [str(r_start), str(r_end)]
+
+        return {
+            "protocol_version": 1,
+            "engine": "exllamav3",
+            "engine_version": engine_version,
+            "server": "tabbyAPI",
+            "model_id": self.model_dir.name,
+            "quant_sha256": self.quant_sha256,
+            "quant_spec": self.quant_spec,
+            "num_layers": int(self.config.num_hidden_layers),
+            "hidden_size": int(self.config.hidden_size),
+            "num_streams": num_streams,
+            "kv_cache_quant": self._normalized_kv_quant(),
+            "context_length": int(self.max_seq_len),
+            "supported_sites": ["residual_stream_post_layer"],
+            "supported_stream_modes": ["mean", "per_stream"] if num_streams > 1 else ["mean"],
+            "chat_template_sha256": template_sha,
+            "chat_template": template_str,
+            "reasoning_tags": tags,
+        }
+
+    async def _wait_generator_idle(self, timeout: float = 30.0) -> None:
+        if self.generator is None:
+            return
+        deadline = time.monotonic() + timeout
+        while len(self.generator.jobs) > 0:
+            if time.monotonic() > deadline:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Server busy with active generation jobs; diagnostics timed out.",
+                )
+            await asyncio.sleep(0.01)
+
+    async def diagnostics_capture(
+        self,
+        *,
+        prompts: List[str],
+        sites: List[str],
+        layers: Optional[List[int]],
+        position: Any,
+        stream_mode: str,
+        max_think_tokens: int,
+        control_vector_name: Optional[str],
+    ) -> bytes:
+        cv = self.resolve_control_vector(control_vector_name)
+        if not prompts:
+            raise HTTPException(status_code=400, detail="prompts must be non-empty")
+
+        effective_prompts = list(prompts)
+        effective_pos = position
+        if position == "after_think":
+            end_tag = getattr(self, "reasoning_end_token", None)
+            if not end_tag or end_tag == "auto":
+                end_tag = "</think>"
+            expanded: List[str] = []
+            for prompt in effective_prompts:
+                if end_tag in prompt:
+                    expanded.append(prompt)
+                else:
+                    # Short greedy generation up to the end-of-reasoning delimiter
+                    from exllamav3.generator.sampler import ComboSampler
+
+                    ids = self.encode_prompt(prompt, add_bos=False)
+                    job = AsyncJob(
+                        self.generator,
+                        input_ids=ids,
+                        max_new_tokens=max(1, int(max_think_tokens)),
+                        sampler=ComboSampler(temperature=0.0),
+                        stop_conditions=[end_tag],
+                        control_vector=cv,
+                    )
+                    chunks: List[str] = []
+                    async for res in job:
+                        chunks.append(res.get("text", ""))
+                    expanded.append(prompt + "".join(chunks))
+            effective_prompts = expanded
+            effective_pos = "last_prompt_token"
+
+        add_bos = bool(self.hf_model.add_bos_token() and self.bos_token_id is not None)
+        async with self.diagnostics_lock:
+            await self._wait_generator_idle()
+            sim_kvq = sim_kvq_from_cache(self.cache)
+            try:
+                tensors, token_counts, elapsed_ms = capture_hidden_states(
+                    self.model,
+                    self.tokenizer,
+                    effective_prompts,
+                    sites=sites,
+                    layers=layers,
+                    position=effective_pos,
+                    stream_mode=stream_mode,
+                    control_vector=cv,
+                    sim_kvq=sim_kvq,
+                    add_bos=add_bos,
+                    max_seq_len=self.max_seq_len,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        meta = {
+            "quant_sha256": str(self.quant_sha256),
+            "kv_cache_quant": str(self._normalized_kv_quant()),
+            "stream_mode": str(stream_mode),
+            "position": str(position),
+            "token_counts": json.dumps(token_counts),
+            "elapsed_ms": f"{elapsed_ms:.3f}",
+        }
+        return safetensors_save(tensors, metadata=meta)
+
+    async def diagnostics_logprobs(
+        self,
+        *,
+        prompt: str,
+        continuation: Optional[str],
+        top_k: int,
+        max_positions: int,
+        include_prompt_nll: bool,
+        control_vector_name: Optional[str],
+    ) -> dict:
+        cv = self.resolve_control_vector(control_vector_name)
+        add_bos = bool(self.hf_model.add_bos_token() and self.bos_token_id is not None)
+        async with self.diagnostics_lock:
+            await self._wait_generator_idle()
+            sim_kvq = sim_kvq_from_cache(self.cache)
+            return teacher_forced_logprobs(
+                self.model,
+                self.tokenizer,
+                prompt,
+                continuation,
+                top_k=top_k,
+                max_positions=max_positions,
+                include_prompt_nll=include_prompt_nll,
+                control_vector=cv,
+                sim_kvq=sim_kvq,
+                add_bos=add_bos,
+                max_seq_len=self.max_seq_len,
+            )
+
     # Required methods
     @classmethod
     async def create(cls, model_directory: pathlib.Path, hf_model: HFModel, **kwargs):
@@ -437,6 +648,7 @@ class ExllamaV3Container:
 
         self.model_dir = model_directory
         self.quant_sha256 = self._compute_quant_sha256(model_directory)
+        self.quant_spec = self._detect_quant_spec(model_directory)
         self.hf_model = hf_model
         # Optional RYS layer map (list of layer indices or a string spec such
         # as "0..6,4..6"); must be set when the config is created so the model

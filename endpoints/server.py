@@ -20,6 +20,7 @@ from common.tabby_config import config
 from endpoints.Kobold import router as KoboldRouter
 from endpoints.OAI import router as OAIRouter
 from endpoints.core.router import router as CoreRouter
+from endpoints.diagnostics.router import router as DiagnosticsRouter
 from endpoints.ui.router import mount_ui
 
 
@@ -83,6 +84,7 @@ def setup_app(host: Optional[str] = None, port: Optional[int] = None):
 
     # Include core API request paths
     app.include_router(CoreRouter)
+    app.include_router(DiagnosticsRouter)
 
     if config.network.web_ui:
         mount_ui(app)
