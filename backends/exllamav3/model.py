@@ -453,6 +453,7 @@ class ExllamaV3Container:
         return {
             "name": name,
             "content_sha256": cv.content_sha256,
+            "runtime_digest": cv.runtime_digest,
             "layers": sorted(cv.layers),
             "cache_isolated": True,
             "provenance_warnings": warnings,
@@ -602,6 +603,7 @@ class ExllamaV3Container:
         max_positions: int,
         include_prompt_nll: bool,
         control_vector_name: Optional[str],
+        target_token_ids: Optional[list[list[int]]] = None,
     ) -> dict:
         cv = self.resolve_control_vector(control_vector_name)
         add_bos = bool(self.hf_model.add_bos_token() and self.bos_token_id is not None)
@@ -620,6 +622,7 @@ class ExllamaV3Container:
                 sim_kvq=sim_kvq,
                 add_bos=add_bos,
                 max_seq_len=self.max_seq_len,
+                target_token_ids=target_token_ids,
             )
 
     # Required methods

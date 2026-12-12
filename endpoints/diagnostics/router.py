@@ -32,6 +32,7 @@ class LogprobsRequestBody(BaseModel):
     max_positions: int = 50
     include_prompt_nll: bool = False
     control_vector: Optional[str] = None
+    target_token_ids: Optional[List[List[int]]] = None
 
 
 @router.get(
@@ -120,4 +121,5 @@ async def diagnostics_logprobs(body: LogprobsRequestBody) -> dict[str, Any]:
         max_positions=body.max_positions,
         include_prompt_nll=body.include_prompt_nll,
         control_vector_name=body.control_vector,
+        target_token_ids=body.target_token_ids,
     )
