@@ -438,11 +438,13 @@ class ExllamaV3Container:
     def register_control_vector_bytes(self, name: str, raw_bytes: bytes) -> dict:
         hidden_size = getattr(self.config, "hidden_size", None)
         num_layers = getattr(self.config, "num_hidden_layers", None)
+        num_streams = int(getattr(self.config, "hc_mult", 1) or 1)
         try:
             cv = ControlVector.from_bytes(
                 raw_bytes,
                 name=name,
                 expected_hidden_size=hidden_size,
+                expected_num_streams=num_streams,
                 num_layers=num_layers,
             )
         except ControlVectorError as exc:
@@ -495,7 +497,9 @@ class ExllamaV3Container:
             "kv_cache_quant": self._normalized_kv_quant(),
             "context_length": int(self.max_seq_len),
             "supported_sites": ["residual_stream_post_layer"],
-            "supported_stream_modes": ["mean", "per_stream"] if num_streams > 1 else ["mean"],
+            "supported_stream_modes": (
+                ["mean", "per_stream", "concat"] if num_streams > 1 else ["mean"]
+            ),
             "chat_template_sha256": template_sha,
             "chat_template": template_str,
             "reasoning_tags": tags,
