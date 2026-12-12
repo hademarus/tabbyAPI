@@ -379,6 +379,7 @@ class ExllamaV3Container:
             return
         hidden_size = getattr(self.config, "hidden_size", None)
         num_layers = getattr(self.config, "num_hidden_layers", None)
+        num_streams = int(getattr(self.config, "hc_mult", 1) or 1)
         to_load: Dict[str, pathlib.Path] = {}
 
         cv_dir = getattr(cv_cfg, "control_vector_dir", None)
@@ -398,6 +399,7 @@ class ExllamaV3Container:
                     fpath,
                     name=name,
                     expected_hidden_size=hidden_size,
+                    expected_num_streams=num_streams,
                     num_layers=num_layers,
                 )
                 self.register_control_vector(name, cv)
