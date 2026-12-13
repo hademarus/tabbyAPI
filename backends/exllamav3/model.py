@@ -386,7 +386,8 @@ class ExllamaV3Container:
         if cv_cfg is None:
             return
         hidden_size = getattr(self.config, "hidden_size", None)
-        num_layers = getattr(self.config, "num_hidden_layers", None)
+        lmap = getattr(self.config, "layer_map", None)
+        num_layers = len(lmap) if lmap else getattr(self.config, "num_hidden_layers", None)
         num_streams = int(getattr(self.config, "hc_mult", 1) or 1)
         to_load: Dict[str, pathlib.Path] = {}
 
