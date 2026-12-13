@@ -449,7 +449,7 @@ class ExllamaV3Container:
                 expected_num_streams=num_streams,
                 num_layers=num_layers,
             )
-        except ControlVectorError as exc:
+        except (ControlVectorError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         warnings = self.register_control_vector(name, cv)
         return {
@@ -505,7 +505,7 @@ class ExllamaV3Container:
             "context_length": int(self.max_seq_len),
             "supported_sites": ["residual_stream_post_layer"],
             "supported_stream_modes": (
-                ["mean", "per_stream", "concat"] if num_streams > 1 else ["mean"]
+                ["mean", "per_stream", "concat", "single"] if num_streams > 1 else ["mean", "single"]
             ),
             "chat_template_sha256": template_sha,
             "chat_template": template_str,
