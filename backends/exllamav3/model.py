@@ -437,7 +437,8 @@ class ExllamaV3Container:
 
     def register_control_vector_bytes(self, name: str, raw_bytes: bytes) -> dict:
         hidden_size = getattr(self.config, "hidden_size", None)
-        num_layers = getattr(self.config, "num_hidden_layers", None)
+        lmap = getattr(self.config, "layer_map", None)
+        num_layers = len(lmap) if lmap else getattr(self.config, "num_hidden_layers", None)
         num_streams = int(getattr(self.config, "hc_mult", 1) or 1)
         try:
             cv = ControlVector.from_bytes(
@@ -492,7 +493,11 @@ class ExllamaV3Container:
             "model_id": self.model_dir.name,
             "quant_sha256": self.quant_sha256,
             "quant_spec": self.quant_spec,
-            "num_layers": int(self.config.num_hidden_layers),
+            "num_layers": int(
+                len(self.config.layer_map)
+                if getattr(self.config, "layer_map", None)
+                else self.config.num_hidden_layers
+            ),
             "hidden_size": int(self.config.hidden_size),
             "num_streams": num_streams,
             "kv_cache_quant": self._normalized_kv_quant(),
