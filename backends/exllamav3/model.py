@@ -503,7 +503,12 @@ class ExllamaV3Container:
             "num_streams": num_streams,
             "kv_cache_quant": self._normalized_kv_quant(),
             "context_length": int(self.max_seq_len),
-            "supported_sites": ["residual_stream_post_layer"],
+            "supported_sites": [
+                "residual_stream_post_layer",
+                "attn_out_pre_residual",
+                "ffn_out_pre_residual",
+                "router_logits",
+            ],
             "supported_stream_modes": (
                 ["mean", "per_stream", "concat", "single"] if num_streams > 1 else ["mean", "single"]
             ),
